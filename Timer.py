@@ -1,10 +1,15 @@
+import atexit
+import ctypes
+import functools
 import io
 import json
 import math
 import os
+import shutil
 import struct
-import threading
+import tempfile
 import tkinter as tk
+import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -16,69 +21,178 @@ try:
 except ImportError:  # Not on Windows: the app works, without sound
     winsound = None
 
-DEFAULT_WARNINGS = [600, 60, 10]  # Seconds left when a warning sounds
+# The sounds are for a quiet classroom during an assessment: soft, short and calm.
+# Tones: (multiple of the note's frequency, loudness from 0 to 1, fading per second)
+SOFT = [(1, 0.42, 2.2), (2, 0.1, 4), (3, 0.03, 7)]
+WARM = [(1, 0.4, 2.6), (2, 0.07, 5)]
+BOWL = [(1, 0.24, 1.1), (1.004, 0.18, 1.1), (2.71, 0.05, 2.5)]
+HUM = [(1, 0.42, 0), (2, 0.04, 0)]
+TAP = [(1, 0.42, 7), (2, 0.08, 12)]
+
+# Notes: (start, length, frequency in Hz, time to reach full loudness, tone), in seconds
+WARNING_TONES = {
+    "Soft chime": [(0, 2, 523, 0.012, SOFT)],
+    "Two notes": [(0, 1.2, 392, 0.02, WARM), (0.5, 1.6, 523, 0.02, WARM)],
+    "Slow bowl": [(0, 3, 330, 0.06, BOWL)],
+    "Gentle pulse": [(0, 0.4, 440, 0.09, HUM), (0.6, 0.4, 440, 0.09, HUM)],
+    "Light tap": [(0, 0.8, 784, 0.006, TAP)],
+}
+END_TONES = {
+    "Three chimes": [(0, 1.6, 523, 0.012, SOFT), (1, 1.6, 523, 0.012, SOFT),
+                     (2, 2.4, 392, 0.012, SOFT)],
+}
+TONES = {**WARNING_TONES, **END_TONES}
+VOICE = "Voice"  # Says how much time is left
+WARNING_SOUNDS = [VOICE, *WARNING_TONES]
+END_SOUNDS = [VOICE, *END_TONES]
+
+# The sound to play at each number of seconds left, and for any other time
+DEFAULT_WARNINGS = {600: VOICE, 60: VOICE, 10: "Soft chime"}
+DEFAULT_SOUND = VOICE
+DEFAULT_END_SOUND = VOICE
 MAX_WARNINGS = 15  # So that the settings window fits on small screens
 MAX_WARNING_SECONDS = 99999 * 60 + 59
 
-# Sounds as (frequency in Hz, length in seconds); frequency 0 is silence
-WARNING_SOUND = [(880, 0.15), (0, 0.1), (880, 0.15)]
-FINISH_SOUND = [(660, 0.2), (880, 0.2), (1100, 0.4), (0, 0.2)] * 3
-
 
 def make_wav(notes, rate=22050):
-    """Return the notes as the bytes of a WAV file"""
-    samples = []
-    for frequency, length in notes:
-        count = int(rate * length)
-        for i in range(count):
-            fade = min(1, i / 200, (count - i) / 200)  # Avoids clicks
-            samples.append(int(16000 * fade * math.sin(2 * math.pi * frequency * i / rate)))
+    """Return the notes, mixed together, as the bytes of a WAV file"""
+    samples = [0.0] * round(rate * max(start + length for start, length, *_ in notes))
+    for start, length, frequency, attack, tone in notes:
+        first = round(rate * start)
+        count = min(round(rate * length), len(samples) - first)
+        release = min(0.1, length / 4)
+        for multiple, loudness, fading in tone:
+            step = 2 * math.pi * frequency * multiple / rate
+            for i in range(count):
+                time = i / rate
+                edge = min(1, time / attack, (count - i) / rate / release)
+                edge *= edge * (3 - 2 * edge)  # Rounded, for a soft start and end
+                samples[first + i] += (edge * loudness * math.exp(-fading * time)
+                                       * math.sin(step * i))
     file = io.BytesIO()
     with wave.open(file, "wb") as wav:
         wav.setnchannels(1)
         wav.setsampwidth(2)
         wav.setframerate(rate)
-        wav.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+        wav.writeframes(struct.pack(f"<{len(samples)}h", *(int(32767 * s) for s in samples)))
     return file.getvalue()
 
 
-def play_sound(notes):
-    """Play the notes without making the window wait"""
-    def play():
-        try:
-            winsound.PlaySound(make_wav(notes), winsound.SND_MEMORY)
-        except RuntimeError:
-            pass  # No sound device: the timer still has to work
+@functools.cache
+def sound_folder():
+    """A temporary folder: Windows can only play in the background from a file"""
+    folder = Path(tempfile.mkdtemp(prefix="Timer-"))
+    atexit.register(remove_sounds, folder)
+    return folder
 
-    if winsound:
-        threading.Thread(target=play, daemon=True).start()
+
+def remove_sounds(folder):
+    winsound.PlaySound(None, 0)  # Stop playing, so that the file can be deleted
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+@functools.cache
+def windows_voice():
+    """Return the function speak(text, flags) of the voice built into Windows"""
+    def guid(text):
+        return ctypes.create_string_buffer(uuid.UUID(text).bytes_le, 16)
+
+    # The COM object SpVoice, used through its interface ISpVoice. Any failure
+    # below, or later in speak(), raises OSError.
+    ole32 = ctypes.OleDLL("ole32")
+    ole32.CoInitialize(None)
+    voice = ctypes.c_void_p()
+    ole32.CoCreateInstance(guid("96749377-3391-11D2-9EE3-00C04F797396"), None, 1,
+                           guid("6C44DF74-72B9-4992-A1EC-EF996E0422D4"), ctypes.byref(voice))
+    speak = ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_wchar_p, ctypes.c_ulong,
+                               ctypes.c_void_p)(20, "Speak")  # 20: its place in ISpVoice
+    atexit.register(stop_voice)
+    return lambda text, flags: speak(voice, text, flags, None)
+
+
+SPEAK_IN_BACKGROUND, SPEAK_INSTEAD, SPEAK_XML = 1, 2, 8
+
+
+def stop_voice():
+    if windows_voice.cache_info().currsize:  # Only if it has ever been used
+        try:
+            windows_voice()("", SPEAK_IN_BACKGROUND | SPEAK_INSTEAD)
+        except OSError:
+            pass  # It cannot speak at all, and that must not stop the tones
+
+
+def spoken_text(seconds):
+    if seconds == 0:
+        return "Time is up. Please stop writing."
+    parts = [f"{count} {unit}" + ("s" if count != 1 else "")
+             for count, unit in zip(divmod(seconds, 60), ("minute", "second")) if count]
+    return " and ".join(parts) + " remaining."
+
+
+def play_sound(name, seconds):
+    """Start a sound, instead of any that is still playing. At the end, seconds is 0."""
+    if not winsound:
+        return
+    try:
+        stop_voice()
+        if name == VOICE:
+            winsound.PlaySound(None, 0)
+            try:
+                # Prefer an English voice, and speak a little slower than normal
+                windows_voice()(f'<voice optional="Language=409"><rate absspeed="-1">'
+                                f"{spoken_text(seconds)}</rate></voice>",
+                                SPEAK_IN_BACKGROUND | SPEAK_INSTEAD | SPEAK_XML)
+                return
+            except OSError:  # No voice on this computer: use a tone
+                name = "Soft chime" if seconds else "Three chimes"
+        path = sound_folder() / f"{name}.wav"
+        if not path.exists():
+            path.parent.mkdir(exist_ok=True)  # A clean-up program may have deleted it
+            unfinished = path.with_suffix(".tmp")
+            unfinished.write_bytes(make_wav(TONES[name]))
+            unfinished.replace(path)  # So that a cut-off file is never played
+        winsound.PlaySound(str(path), winsound.SND_FILENAME | winsound.SND_ASYNC
+                           | winsound.SND_NODEFAULT)
+    except (OSError, RuntimeError):
+        pass  # No sound device or full disk: the timer still has to work
 
 
 def default_settings_path():
     return Path(os.environ.get("APPDATA") or Path.home()) / "Timer" / "settings.json"
 
 
-def load_warnings(path):
-    """Read the warnings, or the default ones if there is no usable file"""
+def load_settings(path):
+    """Return the warnings and the end sound, using the defaults for what is unusable"""
     try:
         # utf-8-sig also reads files that Notepad saved with a byte order mark
-        warnings = json.loads(path.read_text(encoding="utf-8-sig"))["warnings"]
-        if isinstance(warnings, list) and all(
-                type(seconds) is int and 0 < seconds <= MAX_WARNING_SECONDS
-                for seconds in warnings):
-            return sorted(set(warnings), reverse=True)[:MAX_WARNINGS]
+        saved = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(saved["warnings"], list):
+            warnings = {}
+            for warning in saved["warnings"]:
+                if type(warning) is int:  # Version 1.1.0 saved only the seconds
+                    warning = {"seconds": warning, "sound": None}
+                seconds, sound = warning["seconds"], warning["sound"]
+                if type(seconds) is not int or not 0 < seconds <= MAX_WARNING_SECONDS:
+                    raise ValueError(seconds)
+                if sound not in WARNING_SOUNDS:
+                    sound = DEFAULT_WARNINGS.get(seconds, DEFAULT_SOUND)
+                warnings[seconds] = sound
+            end_sound = saved.get("end_sound")
+            return (dict(sorted(warnings.items(), reverse=True)[:MAX_WARNINGS]),
+                    end_sound if end_sound in END_SOUNDS else DEFAULT_END_SOUND)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         pass
-    return list(DEFAULT_WARNINGS)
+    return dict(DEFAULT_WARNINGS), DEFAULT_END_SOUND
 
 
-def save_warnings(path, warnings):
+def save_settings(path, warnings, end_sound):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"warnings": warnings}), encoding="utf-8")
+    saved = [{"seconds": seconds, "sound": sound} for seconds, sound in warnings.items()]
+    path.write_text(json.dumps({"warnings": saved, "end_sound": end_sound}), encoding="utf-8")
 
 
 class SettingsWindow:
-    """Lets the user edit, add and remove the warnings"""
+    """Lets the user edit, add and remove the warnings, and choose the end sound"""
 
     def __init__(self, app):
         self.app = app
@@ -89,16 +203,22 @@ class SettingsWindow:
         self.window.transient(app.root)
         self.window.attributes("-topmost", True)  # Or the timer would cover it
 
-        tk.Label(self.window, text="Play a warning sound when\nthis much time is left:").pack(
-            padx=15, pady=(10, 5))
+        tk.Label(self.window, text="Give a warning when this much time is left.\n"
+                                   "Choosing a sound plays it.").pack(padx=15, pady=(10, 5))
 
-        self.rows = []  # (frame, minute entry, second entry) of each warning
+        self.rows = []  # (frame, minute entry, second entry, sound variable)
         self.rows_frame = tk.Frame(self.window)
         self.rows_frame.pack()
         self.no_warnings_label = tk.Label(self.rows_frame, text="No warnings")
 
         self.add_button = tk.Button(self.window, text="Add warning", command=self.add_row)
         self.add_button.pack(pady=5)
+
+        end_frame = tk.Frame(self.window)
+        end_frame.pack(pady=5)
+        tk.Label(end_frame, text="When time is up:").pack(side="left")
+        self.end_sound = tk.StringVar(end_frame, app.end_sound)
+        self.add_sound_menu(end_frame, self.end_sound, END_SOUNDS, lambda: 0)
 
         self.message_label = tk.Label(self.window, text="", fg="red", wraplength=200)
         self.message_label.pack(padx=15)
@@ -112,8 +232,8 @@ class SettingsWindow:
         self.window.bind("<Return>", self.on_enter)
         self.window.bind("<Escape>", lambda event: self.window.destroy())
 
-        for seconds in app.warnings:
-            self.add_row(*divmod(seconds, 60))
+        for seconds, sound in app.warnings.items():
+            self.add_row(*divmod(seconds, 60), sound)
         self.rows_changed()
         self.keep_on_screen(app.root.winfo_rootx(), app.root.winfo_rooty())
         self.window.deiconify()
@@ -122,10 +242,16 @@ class SettingsWindow:
     def on_enter(self, event):
         if isinstance(event.widget, tk.Button):
             event.widget.invoke()  # Enter on Cancel must not save
-        else:
+        elif not isinstance(event.widget, tk.Menubutton):  # Space opens a sound menu
             self.save()
 
-    def add_row(self, minutes="", seconds=""):
+    def add_sound_menu(self, frame, variable, sounds, get_seconds):
+        menu = tk.OptionMenu(frame, variable, *sounds,
+                             command=lambda name: play_sound(name, get_seconds()))
+        menu.config(width=max(map(len, WARNING_SOUNDS + END_SOUNDS)), takefocus=True, pady=2)
+        menu.pack(side="left", padx=(8, 0))
+
+    def add_row(self, minutes="", seconds="", sound=DEFAULT_SOUND):
         frame = tk.Frame(self.rows_frame)
         frame.pack(pady=2)
         entries = []
@@ -135,7 +261,11 @@ class SettingsWindow:
             entry.insert(0, value)
             entry.pack(side="left")
             entries.append(entry)
-        row = (frame, *entries)
+        sound_variable = tk.StringVar(frame, sound)
+        # With no usable time typed yet, the voice says a minute as an example
+        self.add_sound_menu(frame, sound_variable, WARNING_SOUNDS,
+                            lambda: self.read_time(*entries)[0] or 60)
+        row = (frame, *entries, sound_variable)
         tk.Button(frame, text="Remove", command=lambda: self.remove_row(row)).pack(
             side="left", padx=(8, 0))
         self.rows.append(row)
@@ -168,34 +298,41 @@ class SettingsWindow:
         y = max(window.winfo_vrooty(), min(y, bottom - window.winfo_reqheight() - 80))
         window.geometry(f"+{x}+{y}")
 
-    def save(self):
-        warnings = set()
-        for _, minute_entry, second_entry in self.rows:
-            texts = [minute_entry.get().strip(), second_entry.get().strip()]
-            if texts == ["", ""]:
-                continue  # Nothing typed: no warning
-            if not all(text == "" or (text.isascii() and text.isdigit() and len(text) <= 5)
-                       for text in texts):
-                return self.reject(minute_entry, "Use whole numbers of up to 5 digits.")
-            minutes, seconds = (int(text or 0) for text in texts)
-            total = minutes * 60 + seconds
-            if total == 0:
-                return self.reject(minute_entry, "A warning needs at least 1 second.")
-            if total > MAX_WARNING_SECONDS:
-                return self.reject(minute_entry, "This time is too long.")
-            warnings.add(total)
+    def read_time(self, minute_entry, second_entry):
+        """Return (seconds, None), (None, what is wrong), or (None, None) if empty"""
+        texts = [minute_entry.get().strip(), second_entry.get().strip()]
+        if texts == ["", ""]:
+            return None, None
+        if not all(text == "" or (text.isascii() and text.isdigit() and len(text) <= 5)
+                   for text in texts):
+            return None, "Use whole numbers of up to 5 digits."
+        minutes, seconds = (int(text or 0) for text in texts)
+        total = minutes * 60 + seconds
+        if total == 0:
+            return None, "A warning needs at least 1 second."
+        if total > MAX_WARNING_SECONDS:
+            return None, "This time is too long."
+        return total, None
 
-        self.app.warnings = sorted(warnings, reverse=True)
+    def save(self):
+        warnings = {}
+        for _, minute_entry, second_entry, sound_variable in self.rows:
+            seconds, problem = self.read_time(minute_entry, second_entry)
+            if problem:
+                self.message_label.config(text=problem)
+                minute_entry.focus_set()
+                return
+            if seconds:  # An empty row is no warning
+                warnings[seconds] = sound_variable.get()
+
+        self.app.warnings = dict(sorted(warnings.items(), reverse=True))
+        self.app.end_sound = self.end_sound.get()
         try:
             self.app.save_settings()
         except OSError:
             self.message_label.config(text="In use now, but could not be saved for next time.")
             return
         self.window.destroy()
-
-    def reject(self, entry, message):
-        self.message_label.config(text=message)
-        entry.focus_set()
 
 
 class TimerApp:
@@ -205,7 +342,9 @@ class TimerApp:
         """Without a settings_path, settings are neither loaded nor saved"""
         self.root = root
         self.settings_path = settings_path
-        self.warnings = load_warnings(settings_path) if settings_path else list(DEFAULT_WARNINGS)
+        self.warnings, self.end_sound = dict(DEFAULT_WARNINGS), DEFAULT_END_SOUND
+        if settings_path:
+            self.warnings, self.end_sound = load_settings(settings_path)
         self.settings_window = None
         root.title("Timer")
         root.attributes("-topmost", True)
@@ -339,7 +478,7 @@ class TimerApp:
 
     def save_settings(self):
         if self.settings_path:
-            save_warnings(self.settings_path, self.warnings)
+            save_settings(self.settings_path, self.warnings, self.end_sound)
 
     def update_clock(self):
         now = datetime.now().strftime("%H:%M:%S")
@@ -454,14 +593,14 @@ class TimerApp:
             self.show_time()
             self.schedule_tick(1000)
             if self.total_seconds in self.warnings:
-                play_sound(WARNING_SOUND)
+                play_sound(self.warnings[self.total_seconds], self.total_seconds)
         else:  # Timer finished
             self.timer_label.config(text="Time's up!")
             self.running = False
             self.countdown_job = None
             self.tick_left_ms = 1000
             self.pause_button.config(text="Pause")
-            play_sound(FINISH_SOUND)
+            play_sound(self.end_sound, 0)
 
 
 if __name__ == "__main__":

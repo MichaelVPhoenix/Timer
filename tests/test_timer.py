@@ -11,6 +11,8 @@ decorator so the test guards the fix from then on.
 import io
 import json
 import re
+import shutil
+import struct
 import sys
 import tempfile
 import time
@@ -24,7 +26,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import Timer  # noqa: E402
-from Timer import FINISH_SOUND, WARNING_SOUND, TimerApp  # noqa: E402
+from Timer import DEFAULT_WARNINGS, VOICE, TimerApp  # noqa: E402
 
 
 class FakeTimeRoot(tk.Tk):
@@ -66,9 +68,9 @@ class TimerTestCase(unittest.TestCase):
         clock = mock.patch("Timer.monotonic", lambda: self.root.now_ms / 1000)
         clock.start()
         self.addCleanup(clock.stop)
-        self.sounds = []  # (seconds since the start, sound) instead of real sound
-        sound = mock.patch("Timer.play_sound", lambda notes: self.sounds.append(
-            (self.root.now_ms / 1000, notes)))
+        self.sounds = []  # (seconds since the start, sound, seconds left), not played
+        sound = mock.patch("Timer.play_sound", lambda name, seconds: self.sounds.append(
+            (self.root.now_ms / 1000, name, seconds)))
         sound.start()
         self.addCleanup(sound.stop)
         self.app = TimerApp(self.root)
@@ -496,35 +498,36 @@ class SoundTests(TimerTestCase):
     def test_default_warnings_and_end_sound(self):
         self.start(minutes="11")
         self.root.advance(700)
-        self.assertEqual(self.sounds, [(60, WARNING_SOUND), (600, WARNING_SOUND),
-                                       (650, WARNING_SOUND), (660, FINISH_SOUND)])
+        self.assertEqual(self.sounds, [(60, VOICE, 600), (600, VOICE, 60),
+                                       (650, "Soft chime", 10), (660, VOICE, 0)])
 
     def test_no_warning_for_the_time_the_countdown_starts_from(self):
         self.start(minutes="1")
         self.root.advance(49.9)
         self.assertEqual(self.sounds, [])
         self.root.advance(0.1)
-        self.assertEqual(self.sounds, [(50, WARNING_SOUND)])
+        self.assertEqual(self.sounds, [(50, "Soft chime", 10)])
 
     def test_custom_warnings(self):
-        self.app.warnings = [25, 5]
+        self.app.warnings = {25: "Two notes", 5: "Slow bowl"}
+        self.app.end_sound = "Three chimes"
         self.start(seconds="30")
         self.root.advance(30)
-        self.assertEqual(self.sounds, [(5, WARNING_SOUND), (25, WARNING_SOUND),
-                                       (30, FINISH_SOUND)])
+        self.assertEqual(self.sounds, [(5, "Two notes", 25), (25, "Slow bowl", 5),
+                                       (30, "Three chimes", 0)])
 
     def test_without_warnings_only_the_end_sounds(self):
-        self.app.warnings = []
+        self.app.warnings = {}
         self.start(minutes="11")
         self.root.advance(660)
-        self.assertEqual(self.sounds, [(660, FINISH_SOUND)])
+        self.assertEqual(self.sounds, [(660, VOICE, 0)])
 
     def test_pausing_at_a_warning_does_not_repeat_it(self):
         self.start(seconds="12")
         self.root.advance(2)
         for _ in range(4):
             self.app.pause_button.invoke()
-        self.assertEqual(self.sounds, [(2, WARNING_SOUND)])
+        self.assertEqual(self.sounds, [(2, "Soft chime", 10)])
 
     def test_reset_is_silent(self):
         self.start(seconds="12")
@@ -535,34 +538,171 @@ class SoundTests(TimerTestCase):
 
 
 class PlaySoundTests(unittest.TestCase):
-    """play_sound() itself, with the Windows sound module replaced."""
-    SND_MEMORY = 4  # The only flag: with SND_ASYNC, playing from memory fails
+    """play_sound() itself, with the Windows sound module and voice replaced."""
 
-    def play(self, **behaviour):
-        with (mock.patch("Timer.winsound") as winsound,
-              mock.patch("Timer.threading.Thread") as thread):
-            winsound.SND_MEMORY = self.SND_MEMORY
-            winsound.PlaySound.configure_mock(**behaviour)
-            Timer.play_sound(WARNING_SOUND)
-            self.assertTrue(thread.call_args.kwargs["daemon"])
-            winsound.PlaySound.assert_not_called()  # Would block the window
-            thread.call_args.kwargs["target"]()
-        return winsound.PlaySound
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.speak = mock.Mock()
+        voice = mock.Mock(return_value=self.speak)
+        voice.cache_info.return_value.currsize = 1
+        for name, replacement in (
+                ("sound_folder", lambda: self.folder), ("windows_voice", voice),
+                ("winsound", mock.Mock(SND_FILENAME=1, SND_ASYNC=2, SND_NODEFAULT=4))):
+            patch = mock.patch(f"Timer.{name}", replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
 
-    def test_plays_a_valid_wav_of_the_right_length(self):
-        for notes in (WARNING_SOUND, FINISH_SOUND):
-            with wave.open(io.BytesIO(Timer.make_wav(notes))) as wav:
-                self.assertAlmostEqual(wav.getnframes() / wav.getframerate(),
-                                       sum(length for _, length in notes), places=2)
-                self.assertGreater(max(wav.readframes(2000)), 0)
-        self.play().assert_called_once_with(Timer.make_wav(WARNING_SOUND), self.SND_MEMORY)
+    def played(self):
+        """The names of the files played since the last call."""
+        calls = [call.args for call in Timer.winsound.PlaySound.call_args_list]
+        Timer.winsound.PlaySound.reset_mock()
+        return [Path(file).stem for file, _ in calls if file]
+
+    def test_plays_a_file_without_waiting(self):
+        for _ in range(2):  # The second time, the file is already there
+            Timer.play_sound("Slow bowl", 10)
+            Timer.winsound.PlaySound.assert_called_once_with(
+                str(self.folder / "Slow bowl.wav"), 1 | 2 | 4)
+            Timer.winsound.PlaySound.reset_mock()
+        self.assertEqual((self.folder / "Slow bowl.wav").read_bytes(),
+                         Timer.make_wav(Timer.TONES["Slow bowl"]))
+
+    def test_tones_are_different_calm_and_loud_enough(self):
+        files = {name: Timer.make_wav(notes) for name, notes in Timer.TONES.items()}
+        self.assertEqual(len(set(files.values())), 6)
+        for name, content in files.items():
+            with self.subTest(name), wave.open(io.BytesIO(content)) as wav:
+                self.assertLess(wav.getnframes() / wav.getframerate(), 5)
+                data = wav.readframes(wav.getnframes())
+                samples = struct.unpack(f"<{len(data) // 2}h", data)
+                peak = max(map(abs, samples)) / 32767
+                self.assertGreater(peak, 0.4)
+                self.assertLess(peak, 0.6)
+                # No sudden start: the first 2 ms stay quiet
+                self.assertLess(max(map(abs, samples[:44])) / 32767, 0.15)
+
+    def test_every_default_and_choice_exists(self):
+        self.assertEqual(len(Timer.WARNING_TONES), 5)
+        self.assertLessEqual({Timer.DEFAULT_SOUND, *DEFAULT_WARNINGS.values()},
+                             set(Timer.WARNING_SOUNDS))
+        self.assertIn(Timer.DEFAULT_END_SOUND, Timer.END_SOUNDS)
+        self.assertEqual({*Timer.WARNING_SOUNDS, *Timer.END_SOUNDS} - {VOICE}, set(Timer.TONES))
+
+    def test_spoken_text(self):
+        for seconds, text in ((600, "10 minutes remaining."), (60, "1 minute remaining."),
+                              (10, "10 seconds remaining."), (1, "1 second remaining."),
+                              (150, "2 minutes and 30 seconds remaining."),
+                              (61, "1 minute and 1 second remaining."),
+                              (0, "Time is up. Please stop writing.")):
+            self.assertEqual(Timer.spoken_text(seconds), text)
+
+    def test_voice_speaks_in_the_background_instead_of_other_sounds(self):
+        Timer.play_sound(VOICE, 600)
+        Timer.winsound.PlaySound.assert_called_once_with(None, 0)
+        text, flags = self.speak.call_args.args
+        self.assertIn(">10 minutes remaining.<", text)
+        self.assertEqual(flags, 1 | 2 | 8)
+
+    def test_a_tone_stops_the_voice(self):
+        Timer.play_sound("Light tap", 10)
+        self.speak.assert_called_once_with("", 1 | 2)
+        self.assertEqual(self.played(), ["Light tap"])
+
+    def test_the_voice_is_not_started_just_to_stop_it(self):
+        Timer.windows_voice.cache_info.return_value.currsize = 0
+        Timer.play_sound("Light tap", 10)
+        Timer.windows_voice.assert_not_called()
+
+    def test_without_a_voice_a_tone_plays(self):
+        Timer.windows_voice.cache_info.return_value.currsize = 0
+        Timer.windows_voice.side_effect = OSError("Class not registered")
+        Timer.play_sound(VOICE, 600)
+        self.assertEqual(self.played(), ["Soft chime"])
+        Timer.play_sound(VOICE, 0)
+        self.assertEqual(self.played(), ["Three chimes"])
+
+    def test_a_voice_that_cannot_speak_does_not_silence_the_tones(self):
+        self.speak.side_effect = OSError("No voice found")
+        for name, seconds, tone in ((VOICE, 600, "Soft chime"), (VOICE, 60, "Soft chime"),
+                                    ("Light tap", 10, "Light tap"), (VOICE, 0, "Three chimes")):
+            Timer.play_sound(name, seconds)
+            self.assertEqual(self.played(), [tone])
+        Timer.stop_voice()  # Also runs when the app closes
 
     def test_a_missing_sound_device_is_ignored(self):
-        self.play(side_effect=RuntimeError("Failed to play sound")).assert_called_once()
+        Timer.winsound.PlaySound.side_effect = RuntimeError("Failed to play sound")
+        self.speak.side_effect = OSError("No audio device")
+        for name in ("Light tap", VOICE):
+            Timer.play_sound(name, 10)
+
+    def test_sounds_come_back_after_their_folder_is_deleted(self):
+        self.folder = self.folder / "sounds"
+        for _ in range(2):
+            Timer.play_sound("Three chimes", 0)
+            self.assertEqual(self.played(), ["Three chimes"])
+            self.assertTrue((self.folder / "Three chimes.wav").exists())
+            shutil.rmtree(self.folder)
+
+    def test_a_folder_that_cannot_be_written_is_ignored(self):
+        self.folder = self.folder / "file"
+        self.folder.write_text("a file where the folder should be")
+        Timer.play_sound("Light tap", 10)
+        self.assertEqual(self.played(), [])
+
+    def test_a_partly_written_sound_is_not_kept(self):
+        def disk_full(path, content):
+            path.open("wb").close()
+            raise OSError("No space left on device")
+
+        with mock.patch("Timer.Path.write_bytes", disk_full):
+            Timer.play_sound("Light tap", 10)
+        self.assertEqual(self.played(), [])
+        Timer.play_sound("Light tap", 10)
+        self.assertEqual(self.played(), ["Light tap"])
+        self.assertEqual((self.folder / "Light tap.wav").read_bytes(),
+                         Timer.make_wav(Timer.TONES["Light tap"]))
 
     def test_works_without_the_windows_sound_module(self):
         with mock.patch("Timer.winsound", None):
-            Timer.play_sound(WARNING_SOUND)
+            Timer.play_sound("Light tap", 10)
+            Timer.play_sound(VOICE, 10)
+        self.speak.assert_not_called()
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_sound_files_are_removed_after_stopping_the_sound(self):
+        Timer.play_sound("Light tap", 10)
+        Timer.remove_sounds(self.folder)
+        Timer.winsound.PlaySound.assert_called_with(None, 0)
+        self.assertFalse(self.folder.exists())
+        self.folder.mkdir()  # For the clean-up of this test
+
+
+class WindowsVoiceTests(unittest.TestCase):
+    def test_the_real_voice_accepts_text_and_is_stopped_at_exit(self):
+        Timer.windows_voice.cache_clear()
+        self.addCleanup(Timer.windows_voice.cache_clear)
+        with mock.patch("Timer.atexit.register") as register:
+            try:
+                speak = Timer.windows_voice()
+                speak('<volume level="0">1 minute remaining.</volume>', 1 | 2 | 8)
+                speak("", 1 | 2)
+            except OSError as error:
+                self.skipTest(f"No voice on this computer: {error}")
+        register.assert_called_once_with(Timer.stop_voice)
+
+
+class SoundFolderTests(unittest.TestCase):
+    def test_one_folder_is_made_and_removed_at_exit(self):
+        Timer.sound_folder.cache_clear()
+        self.addCleanup(Timer.sound_folder.cache_clear)
+        with (mock.patch("Timer.tempfile.mkdtemp", return_value="sounds") as mkdtemp,
+              mock.patch("Timer.atexit.register") as register):
+            self.assertEqual(Timer.sound_folder(), Path("sounds"))
+            self.assertEqual(Timer.sound_folder(), Path("sounds"))
+        mkdtemp.assert_called_once()
+        register.assert_called_once_with(Timer.remove_sounds, Path("sounds"))
 
 
 class UnseenToplevel(tk.Toplevel):
@@ -590,7 +730,7 @@ class SettingsTests(TimerTestCase):
             self.remove(settings, 0)
         for minutes, seconds in values:
             settings.add_button.invoke()
-            _, minute_entry, second_entry = settings.rows[-1]
+            _, minute_entry, second_entry, _ = settings.rows[-1]
             minute_entry.insert(0, minutes)
             second_entry.insert(0, seconds)
 
@@ -602,22 +742,70 @@ class SettingsTests(TimerTestCase):
 
     def test_shows_the_current_warnings(self):
         rows = self.open().rows
-        self.assertEqual([(m.get(), s.get()) for _, m, s in rows],
-                         [("10", "0"), ("1", "0"), ("0", "10")])
+        self.assertEqual([(m.get(), s.get(), sound.get()) for _, m, s, sound in rows],
+                         [("10", "0", VOICE), ("1", "0", VOICE), ("0", "10", "Soft chime")])
 
     def test_save_applies_and_remembers(self):
         settings = self.open()
         self.fill(settings, ("", "5"), ("2", "30"), ("", "90"), ("1", "30"), ("", ""))
         settings.save_button.invoke()
         self.assertFalse(self.is_open(settings))
-        self.assertEqual(self.app.warnings, [150, 90, 5])
-        self.assertEqual(Timer.load_warnings(self.path), [150, 90, 5])
+        expected = [(150, VOICE), (90, VOICE), (5, VOICE)]  # Longest first
+        self.assertEqual(list(self.app.warnings.items()), expected)
+        self.assertEqual(list(Timer.load_settings(self.path)[0].items()), expected)
+
+    def sound_menu(self, settings, frame):
+        """The menu of the sounds that can be chosen in this frame."""
+        button, = [widget for widget in frame.winfo_children()
+                   if isinstance(widget, tk.OptionMenu)]
+        return settings.window.nametowidget(button["menu"])
+
+    def labels(self, menu):
+        return [menu.entrycget(i, "label") for i in range(menu.index("end") + 1)]
+
+    def test_each_warning_has_its_own_sound(self):
+        settings = self.open()
+        self.fill(settings, ("2", ""), ("1", ""), ("", ""), ("x", ""))
+        menus = [self.sound_menu(settings, row[0]) for row in settings.rows]
+        self.assertEqual(self.labels(menus[0]), ["Voice", "Soft chime", "Two notes", "Slow bowl",
+                                                 "Gentle pulse", "Light tap"])
+        menus[0].invoke(2)
+        for menu in menus[1:]:
+            menu.invoke(0)
+        # Choosing plays it, for the typed time or else for a minute as an example
+        self.assertEqual(self.sounds, [(0, "Two notes", 120), (0, VOICE, 60), (0, VOICE, 60),
+                                       (0, VOICE, 60)])
+        self.remove(settings, 3)
+        settings.save_button.invoke()
+        self.assertEqual(self.app.warnings, {120: "Two notes", 60: VOICE})
+        self.assertEqual(Timer.load_settings(self.path)[0], {120: "Two notes", 60: VOICE})
+
+    def test_with_the_same_time_twice_the_last_sound_wins(self):
+        settings = self.open()
+        self.fill(settings, ("1", ""), ("", "60"))
+        settings.rows[1][3].set("Light tap")
+        settings.save_button.invoke()
+        self.assertEqual(self.app.warnings, {60: "Light tap"})
+
+    def test_end_sound_can_be_chosen(self):
+        settings = self.open()
+        frame, = [widget for widget in settings.window.winfo_children()
+                  if any(isinstance(child, tk.OptionMenu) for child in widget.winfo_children())]
+        menu = self.sound_menu(settings, frame)
+        self.assertEqual(self.labels(menu), ["Voice", "Three chimes"])
+        menu.invoke(1)
+        self.assertEqual(self.sounds, [(0, "Three chimes", 0)])
+        self.assertEqual(self.app.end_sound, VOICE)  # Not before Save
+        settings.save_button.invoke()
+        self.assertEqual(self.app.end_sound, "Three chimes")
+        self.assertEqual(Timer.load_settings(self.path), (DEFAULT_WARNINGS, "Three chimes"))
+        self.assertEqual(self.open().end_sound.get(), "Three chimes")
 
     def test_one_warning_can_be_removed(self):
         settings = self.open()
         self.remove(settings, 1)
         settings.save_button.invoke()
-        self.assertEqual(self.app.warnings, [600, 10])
+        self.assertEqual(self.app.warnings, {600: VOICE, 10: "Soft chime"})
 
     def test_all_warnings_can_be_removed(self):
         settings = self.open()
@@ -625,15 +813,15 @@ class SettingsTests(TimerTestCase):
         self.fill(settings)
         self.assertEqual(settings.no_warnings_label.winfo_manager(), "pack")
         settings.save_button.invoke()
-        self.assertEqual(self.app.warnings, [])
-        self.assertEqual(Timer.load_warnings(self.path), [])
+        self.assertEqual(self.app.warnings, {})
+        self.assertEqual(Timer.load_settings(self.path)[0], {})
 
     def test_cancel_changes_nothing(self):
         settings = self.open()
         self.fill(settings, ("7", ""))
         settings.cancel_button.invoke()
         self.assertFalse(self.is_open(settings))
-        self.assertEqual(self.app.warnings, [600, 60, 10])
+        self.assertEqual(self.app.warnings, DEFAULT_WARNINGS)
         self.assertFalse(self.path.exists())
 
     def test_bad_input_is_refused_and_explained(self):
@@ -645,7 +833,7 @@ class SettingsTests(TimerTestCase):
                 settings.save_button.invoke()
                 self.assertTrue(self.is_open(settings))
                 self.assertNotEqual(settings.message_label["text"], "")
-                self.assertEqual(self.app.warnings, [600, 60, 10])
+                self.assertEqual(self.app.warnings, DEFAULT_WARNINGS)
                 settings.cancel_button.invoke()
 
     def test_enter_saves_except_on_a_button(self):
@@ -654,20 +842,23 @@ class SettingsTests(TimerTestCase):
             settings.on_enter(mock.Mock(widget=widget))
 
         settings = self.open()
-        self.assertTrue(settings.window.bind("<Return>"))
+        self.assertIn("on_enter", settings.window.bind("<Return>"))
         self.assertTrue(settings.window.bind("<Escape>"))
         self.fill(settings, ("7", ""))
+        press_enter(next(widget for widget in settings.rows[0][0].winfo_children()
+                         if isinstance(widget, tk.OptionMenu)))
+        self.assertTrue(self.is_open(settings))
         press_enter(settings.add_button)
         self.assertEqual(len(settings.rows), 2)
         press_enter(settings.cancel_button)
         self.assertFalse(self.is_open(settings))
-        self.assertEqual(self.app.warnings, [600, 60, 10])
+        self.assertEqual(self.app.warnings, DEFAULT_WARNINGS)
 
         settings = self.open()
         self.fill(settings, ("7", ""))
         press_enter(settings.rows[0][1])
         self.assertFalse(self.is_open(settings))
-        self.assertEqual(self.app.warnings, [420])
+        self.assertEqual(self.app.warnings, {420: VOICE})
 
     def test_opens_over_the_timer_and_stays_there(self):
         self.show_unseen()
@@ -702,7 +893,7 @@ class SettingsTests(TimerTestCase):
         settings.save_button.invoke()
         self.assertTrue(self.is_open(settings))
         self.assertIn("could not be saved", settings.message_label["text"])
-        self.assertEqual(self.app.warnings, [180])
+        self.assertEqual(self.app.warnings, {180: VOICE})
 
     def test_changes_apply_to_a_running_countdown(self):
         self.start(seconds="30")
@@ -711,30 +902,47 @@ class SettingsTests(TimerTestCase):
         self.fill(settings, ("", "20"))
         settings.save_button.invoke()
         self.root.advance(25)
-        self.assertEqual(self.sounds, [(10, WARNING_SOUND), (30, FINISH_SOUND)])
+        self.assertEqual(self.sounds, [(10, VOICE, 20), (30, VOICE, 0)])
 
     def test_saved_warnings_are_loaded_at_launch(self):
-        Timer.save_warnings(self.path, [42])
+        Timer.save_settings(self.path, {42: "Slow bowl"}, "Three chimes")
         root = FakeTimeRoot()
         self.addCleanup(root.destroy)
-        self.assertEqual(TimerApp(root, self.path).warnings, [42])
+        app = TimerApp(root, self.path)
+        self.assertEqual((app.warnings, app.end_sound), ({42: "Slow bowl"}, "Three chimes"))
 
     def test_hand_edited_settings_files(self):
         self.path.parent.mkdir()
-        self.path.write_text('{"warnings": [5, 20, 5]}', encoding="utf-8-sig")
-        self.assertEqual(Timer.load_warnings(self.path), [20, 5])
+        self.path.write_text('{"warnings": [{"seconds": 5, "sound": "Light tap"}]}',
+                             encoding="utf-8-sig")
+        self.assertEqual(Timer.load_settings(self.path), ({5: "Light tap"}, VOICE))
+        for unknown in ('"Trumpet"', "[]", "null", '"Three chimes"'):
+            self.path.write_text('{"warnings": [{"seconds": 5, "sound": %s}, '
+                                 '{"seconds": 10, "sound": %s}], "end_sound": "Light tap"}'
+                                 % (unknown, unknown))
+            self.assertEqual(Timer.load_settings(self.path), ({10: "Soft chime", 5: VOICE}, VOICE))
         self.path.write_text(json.dumps({"warnings": list(range(1, 100))}))
-        self.assertEqual(len(Timer.load_warnings(self.path)), Timer.MAX_WARNINGS)
+        self.assertEqual(len(Timer.load_settings(self.path)[0]), Timer.MAX_WARNINGS)
+
+    def test_settings_saved_by_version_1_1_0_still_load(self):
+        self.path.parent.mkdir()
+        self.path.write_text('{"warnings": [600, 42, 10]}')
+        self.assertEqual(Timer.load_settings(self.path),
+                         ({600: VOICE, 42: VOICE, 10: "Soft chime"}, VOICE))
+        self.path.write_text('{"warnings": []}')
+        self.assertEqual(Timer.load_settings(self.path), ({}, VOICE))
 
     def test_unusable_settings_file_gives_the_defaults(self):
         self.path.parent.mkdir()
         for content in ("", "not json", "[]", "{}", '{"warnings": 5}',
                         json.dumps({"warnings": [60, "x"]}), '{"warnings": [0]}',
                         '{"warnings": {}}', '{"warnings": ""}', '{"warnings": [9999999]}',
-                        "[" * 100000, '{"warnings": [-5]}', '{"warnings": [true]}', '{"warnings": [1.5]}'):
+                        "[" * 100000, '{"warnings": [-5]}', '{"warnings": [true]}', '{"warnings": [1.5]}',
+                        '{"warnings": [{}]}', '{"warnings": [{"seconds": 5}]}',
+                        '{"warnings": [{"seconds": "5", "sound": "Voice"}]}'):
             with self.subTest(content=content):
                 self.path.write_text(content)
-                self.assertEqual(Timer.load_warnings(self.path), [600, 60, 10])
+                self.assertEqual(Timer.load_settings(self.path), (DEFAULT_WARNINGS, VOICE))
 
 
 class RealTimeSmokeTest(unittest.TestCase):
